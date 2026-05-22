@@ -41,6 +41,19 @@ class ResourceExhaustedError(AgentOrchestratorError):
     def __init__(self, resource: str):
         super().__init__(f"Resource exhausted: {resource}")
 
+
+
+class JsonSerializationError(AgentOrchestratorError):
+    """Raised when a tool result cannot be serialized to JSON."""
+    def __init__(self, detail: str):
+        super().__init__(f"JSON serialization failed: {detail}")
+
+
+class StateTransitionError(AgentOrchestratorError):
+    """Raised when an invalid state machine transition is attempted."""
+    def __init__(self, message: str):
+        super().__init__(f"Invalid state transition: {message}")
+
 # 2019-01-25T13:21:06 update
 
 # 2019-02-15T19:31:32 update

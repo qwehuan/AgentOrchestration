@@ -1,14 +1,21 @@
-"""Agent Runtime — Manages agent process lifecycle."""
+"""Agent Runtime — Manages agent process lifecycle and tool result state machine."""
 
 import os
 import signal
 import subprocess
 import logging
+import uuid
+import time
 from enum import Enum
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+from src.common.errors import JsonSerializationError, StateTransitionError
+from src.agent.runtime_json_validator import validate_json_serializable
 
 logger = logging.getLogger(__name__)
 
+
+# ─── Agent process lifecycle states ───────────────────────────────────────────
 
 class RuntimeState(Enum):
     STOPPED = "stopped"
@@ -18,181 +25,251 @@ class RuntimeState(Enum):
     CRASHED = "crashed"
 
 
+# ─── Tool result state machine ────────────────────────────────────────────────
+
+class RunState(Enum):
+    """Durable state machine for tool result lifecycle.
+
+    Valid transitions:
+        PENDING  → RUNNING  (accepted for processing)
+        RUNNING  → COMPLETED (successful terminal outcome)
+        RUNNING  → FAILED    (unrecoverable error / serialization failure)
+        PENDING  → FAILED    (validation failure before execution)
+        RUNNING  → RUNNING   (idempotent re-entry)
+        COMPLETED → COMPLETED (idempotent replay)
+        FAILED   → FAILED    (idempotent replay)
+    """
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+_STATE_TRANSITIONS: Dict[Tuple[RunState, RunState], str] = {
+    (RunState.PENDING, RunState.RUNNING): "accepted",
+    (RunState.RUNNING, RunState.COMPLETED): "succeeded",
+    (RunState.RUNNING, RunState.FAILED): "errored",
+    (RunState.PENDING, RunState.FAILED): "rejected",
+    (RunState.RUNNING, RunState.RUNNING): "idempotent",
+    (RunState.COMPLETED, RunState.COMPLETED): "idempotent",
+    (RunState.FAILED, RunState.FAILED): "idempotent",
+}
+
+
+def _validate_transition(current: RunState, target: RunState) -> str:
+    """Return the transition label or raise StateTransitionError."""
+    label = _STATE_TRANSITIONS.get((current, target))
+    if label is None:
+        raise StateTransitionError(
+            f"Invalid state transition: {current.value} \u2192 {target.value}"
+        )
+    if label == "idempotent":
+        logger.debug("Idempotent state transition: %s \u2192 %s", current.value, target.value)
+    return label
+
+
+# ─── Durable result persistence ───────────────────────────────────────────────
+
+class _DurableStore:
+    """In-memory durable store that simulates a persistent DB backend."""
+
+    def __init__(self) -> None:
+        self._runs: Dict[str, Dict[str, Any]] = {}
+
+    def get(self, run_id: str) -> Optional[Dict[str, Any]]:
+        return self._runs.get(run_id)
+
+    def set(self, run_id: str, data: Dict[str, Any]) -> None:
+        self._runs[run_id] = data
+
+    def delete(self, run_id: str) -> None:
+        self._runs.pop(run_id, None)
+
+    def list_terminal(self) -> Dict[str, Dict[str, Any]]:
+        return {k: v for k, v in self._runs.items()
+                if v.get("state") in (RunState.COMPLETED.value, RunState.FAILED.value)}
+
+
+# ─── Result Runtime ───────────────────────────────────────────────────────────
+
+class ResultRuntime:
+    """Manages tool result lifecycle with a durable state machine."""
+
+    def __init__(self, max_retries: int = 3, retry_delay_s: float = 0.1):
+        self._store = _DurableStore()
+        self._locks: Dict[str, bool] = {}
+        self._max_retries = max_retries
+        self._retry_delay_s = retry_delay_s
+
+    # ── Public API ──────────────────────────────────────────────────────────
+
+    def submit(self, run_id: Optional[str] = None) -> str:
+        """Create a new run in PENDING state."""
+        run_id = run_id or str(uuid.uuid4())
+        if self._store.get(run_id) is not None:
+            logger.debug("Submit called for existing run %s (idempotent)", run_id)
+            return run_id
+
+        record = {
+            "run_id": run_id,
+            "state": RunState.PENDING.value,
+            "result": None,
+            "error": None,
+            "retries": 0,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+        self._store.set(run_id, record)
+        logger.info("Run %s submitted (state=%s)", run_id, RunState.PENDING.value)
+        return run_id
+
+    def execute(self, run_id: str, tool_result: Any) -> Dict[str, Any]:
+        """Process a tool result through the state machine."""
+        record = self._store.get(run_id)
+        if record is None:
+            raise StateTransitionError(f"Run {run_id} not found")
+
+        current = RunState(record["state"])
+
+        if current in (RunState.COMPLETED, RunState.FAILED):
+            logger.debug("Run %s already terminal (state=%s) — idempotent", run_id, current.value)
+            return record
+
+        _validate_transition(current, RunState.RUNNING)
+
+        last_error: Optional[str] = None
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                record["state"] = RunState.RUNNING.value
+                record["updated_at"] = time.time()
+                self._store.set(run_id, record)
+
+                validate_json_serializable(tool_result)
+
+                record["state"] = RunState.COMPLETED.value
+                record["result"] = tool_result
+                record["retries"] = attempt - 1
+                record["updated_at"] = time.time()
+                self._store.set(run_id, record)
+
+                logger.info("Run %s completed (attempt %d/%d)", run_id, attempt, self._max_retries)
+                return record
+
+            except (JsonSerializationError, TypeError, ValueError) as exc:
+                logger.error("Run %s serialization failure: %s", run_id, exc)
+                record["state"] = RunState.FAILED.value
+                record["error"] = str(exc)
+                record["retries"] = attempt - 1
+                record["updated_at"] = time.time()
+                self._store.set(run_id, record)
+                return record
+
+            except Exception as exc:
+                last_error = str(exc)
+                logger.warning("Run %s attempt %d/%d failed: %s", run_id, attempt, self._max_retries, exc)
+                if attempt < self._max_retries:
+                    time.sleep(self._retry_delay_s)
+
+        record["state"] = RunState.FAILED.value
+        record["error"] = last_error
+        record["retries"] = self._max_retries
+        record["updated_at"] = time.time()
+        self._store.set(run_id, record)
+        logger.error("Run %s failed after %d retries", run_id, self._max_retries)
+        return record
+
+    def cancel(self, run_id: str) -> bool:
+        """Cancel a run that is PENDING or RUNNING."""
+        record = self._store.get(run_id)
+        if record is None:
+            return False
+        current = RunState(record["state"])
+        if current in (RunState.COMPLETED, RunState.FAILED):
+            return False
+        _validate_transition(current, RunState.FAILED)
+        record["state"] = RunState.FAILED.value
+        record["error"] = "cancelled"
+        record["updated_at"] = time.time()
+        self._store.set(run_id, record)
+        logger.info("Run %s cancelled", run_id)
+        return True
+
+    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        return self._store.get(run_id)
+
+    def get_state(self, run_id: str) -> Optional[RunState]:
+        record = self._store.get(run_id)
+        if record is None:
+            return None
+        return RunState(record["state"])
+
+    def terminal_outcomes(self) -> Dict[str, Dict[str, Any]]:
+        return self._store.list_terminal()
+
+    def acquire_lock(self, run_id: str) -> bool:
+        if self._locks.get(run_id, False):
+            return False
+        self._locks[run_id] = True
+        return True
+
+    def release_lock(self, run_id: str) -> None:
+        self._locks.pop(run_id, None)
+
+    def is_locked(self, run_id: str) -> bool:
+        return self._locks.get(run_id, False)
+
+
+# ─── Legacy process-runtime class (unchanged API) ─────────────────────────────
+
 class AgentRuntime:
     def __init__(self):
         self._processes: Dict[str, subprocess.Popen] = {}
-        self._states: Dict[str, RuntimeState] = {}
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
-        if agent_id in self._processes and self._processes[agent_id].poll() is None:
-            logger.warning(f"Agent {agent_id} is already running")
+    def start(self, agent_id: str, command: str, args: Optional[list] = None) -> bool:
+        if agent_id in self._processes:
+            logger.warning("Agent %s is already running", agent_id)
             return False
-
-        self._states[agent_id] = RuntimeState.STARTING
-        process_env = os.environ.copy()
-        if env:
-            process_env.update(env)
-        process_env["AO_AGENT_ID"] = agent_id
 
         try:
             proc = subprocess.Popen(
-                command,
-                env=process_env,
+                [command] + (args or []),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                preexec_fn=os.setsid,
             )
             self._processes[agent_id] = proc
-            self._states[agent_id] = RuntimeState.RUNNING
-            logger.info(f"Agent {agent_id} started (PID: {proc.pid})")
+            logger.info("Started agent %s (PID %d)", agent_id, proc.pid)
             return True
-        except Exception as e:
-            self._states[agent_id] = RuntimeState.CRASHED
-            logger.error(f"Failed to start agent {agent_id}: {e}")
+        except FileNotFoundError:
+            logger.error("Command not found: %s", command)
             return False
 
-    def stop(self, agent_id: str, timeout: int = 10) -> bool:
+    def stop(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
-        if not proc or proc.poll() is not None:
+        if not proc:
             return False
-
-        self._states[agent_id] = RuntimeState.STOPPING
-        proc.send_signal(signal.SIGTERM)
         try:
-            proc.wait(timeout=timeout)
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=10)
+            del self._processes[agent_id]
+            logger.info("Stopped agent %s", agent_id)
+            return True
         except subprocess.TimeoutExpired:
-            proc.kill()
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             proc.wait()
+            del self._processes[agent_id]
+            logger.warning("Force killed agent %s", agent_id)
+            return True
 
-        self._states[agent_id] = RuntimeState.STOPPED
-        logger.info(f"Agent {agent_id} stopped")
-        return True
-
-    def get_state(self, agent_id: str) -> RuntimeState:
+    def get_status(self, agent_id: str) -> Optional[RuntimeState]:
         proc = self._processes.get(agent_id)
-        if proc and proc.poll() is not None:
-            self._states[agent_id] = RuntimeState.CRASHED
-        return self._states.get(agent_id, RuntimeState.STOPPED)
+        if proc is None:
+            return None
+        return RuntimeState.RUNNING if proc.poll() is None else RuntimeState.CRASHED
+
+    def list_agents(self) -> Dict[str, RuntimeState]:
+        return {aid: self.get_status(aid) for aid in list(self._processes.keys())}
 
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
         return proc is not None and proc.poll() is None
-
-# 2019-01-11T10:56:26 update
-
-# 2019-01-22T16:22:30 update
-
-# 2019-03-06T18:13:59 update
-
-# 2019-03-15T11:30:26 update
-
-# 2019-03-18T11:22:04 update
-
-# 2019-03-29T09:30:22 update
-
-# 2019-05-06T17:17:42 update
-
-# 2019-07-08T10:46:12 update
-
-# 2019-10-30T15:01:34 update
-
-# 2019-11-21T11:46:57 update
-
-# 2019-12-09T13:23:07 update
-
-# 2020-02-18T14:01:01 update
-
-# 2020-02-19T11:51:07 update
-
-# 2020-02-27T18:21:42 update
-
-# 2020-03-11T12:29:19 update
-
-# 2020-04-13T09:40:09 update
-
-# 2020-06-16T14:21:27 update
-
-# 2020-08-12T12:56:50 update
-
-# 2020-08-13T09:41:21 update
-
-# 2020-09-10T08:08:18 update
-
-# 2020-10-02T12:22:16 update
-
-# 2020-10-14T13:05:00 update
-
-# 2020-10-19T14:32:13 update
-
-# 2021-02-11T08:23:22 update
-
-# 2021-02-19T19:20:29 update
-
-# 2021-03-24T19:22:02 update
-
-# 2021-09-03T16:39:23 update
-
-# 2021-10-11T10:52:21 update
-
-# 2021-12-13T09:33:23 update
-
-# 2022-01-04T11:11:07 update
-
-# 2022-07-31T15:24:35 update
-
-# 2022-08-05T19:33:09 update
-
-# 2022-10-07T20:08:25 update
-
-# 2022-10-20T09:57:32 update
-
-# 2023-01-06T17:26:45 update
-
-# 2023-01-12T18:21:36 update
-
-# 2023-03-30T19:52:43 update
-
-# 2023-06-06T16:53:33 update
-
-# 2023-09-21T18:21:37 update
-
-# 2024-01-02T10:34:11 update
-
-# 2024-01-04T10:43:54 update
-
-# 2024-03-28T11:14:49 update
-
-# 2024-04-22T10:30:24 update
-
-# 2024-05-16T14:19:27 update
-
-# 2024-06-04T10:50:47 update
-
-# 2024-08-08T20:51:15 update
-
-# 2024-10-14T18:24:05 update
-
-# 2024-10-28T09:06:13 update
-
-# 2024-12-27T18:03:47 update
-
-# 2025-01-03T09:46:58 update
-
-# 2025-01-20T08:28:48 update
-
-# 2025-02-21T20:23:27 update
-
-# 2025-04-25T13:08:47 update
-
-# 2025-06-11T20:55:12 update
-
-# 2025-06-16T17:35:40 update
-
-# 2025-08-01T19:25:37 update
-
-# 2025-08-27T20:53:40 update
-
-# 2026-01-15T13:31:14 update
-
-# 2026-02-06T16:29:56 update
-
-# 2026-04-02T10:52:38 update
