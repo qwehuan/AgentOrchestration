@@ -50,6 +50,16 @@ class Config:
     def to_dict(self) -> Dict:
         return self._data
 
+    @property
+    def allow_localhost(self) -> bool:
+        """Whether localhost/private webhook targets are allowed.
+
+        Default: False — webhook delivery to localhost, 127.0.0.1,
+        0.0.0.0, ::1, and private IP ranges is rejected unless
+        this flag is explicitly enabled.
+        """
+        return self.get("webhooks.allow_localhost", False)
+
 # 2019-03-14T15:29:32 update
 
 # 2019-05-06T15:01:41 update

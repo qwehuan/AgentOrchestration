@@ -24,6 +24,7 @@ dev-dependencies = [
     "pytest-cov>=4.0",
     "flake8>=6.0",
     "mypy>=1.0",
+    "pytest-asyncio>=1.2.0",
 ]
 
 # 2019-01-04T18:40:00 update
