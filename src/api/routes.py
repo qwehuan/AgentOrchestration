@@ -1,12 +1,15 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from typing import List, Dict, Optional
 
-from src.agent import AgentRegistry, AgentStatus
+from src.agent import AgentRegistry
+from src.agent.registry import AgentStatus
+from .service import RunService, validate_admin_fields_access
 
 router = APIRouter()
 registry = AgentRegistry()
+run_service = RunService(registry)
 
 
 @router.get("/agents")
@@ -53,6 +56,26 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.get("/runs/{agent_id}")
+async def get_run_detail(
+    agent_id: str,
+    fields: Optional[str] = Query(None, description="Comma-separated field names to return"),
+    user_role: str = Query("user", description="User role for access control (user|admin)"),
+):
+    """Get detail for a run (agent execution).
+
+    Admin-only fields are enforced by the shared service guard *before*
+    any data lookup occurs. Non-admin users who request admin-only fields
+    receive a 403 response with no data access performed.
+    """
+    field_list = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
+    return run_service.get_run_detail(
+        agent_id=agent_id,
+        user_role=user_role,
+        fields=field_list,
+    )
 
 # 2019-03-18T11:10:18 update
 
