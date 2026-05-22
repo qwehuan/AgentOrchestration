@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 from .routes import router
-from .middleware import AuthMiddleware, RateLimitMiddleware, LoggingMiddleware
+from .middleware import AuthMiddleware, RateLimitMiddleware, LoggingMiddleware, SecurityHeadersMiddleware
 
 
 def create_app(config: Dict = None) -> FastAPI:
@@ -40,7 +40,13 @@ def create_app(config: Dict = None) -> FastAPI:
     async def health():
         return {"status": "healthy", "version": "2.4.1"}
 
-    return app
+    # SecurityHeadersMiddleware wraps the entire ASGI app, making it the
+    # *outermost* layer. This is necessary because Starlette BaseHTTPMiddleware
+    # does not properly propagate raw Response objects (returned early by
+    # e.g. AuthMiddleware) through outer middleware dispatch blocks.
+    from .middleware import SecurityHeadersMiddleware as _SHM
+    wrapped: FastAPI = _SHM(app)  # type: ignore[assignment]
+    return wrapped
 
 # 2019-02-28T12:25:15 update
 

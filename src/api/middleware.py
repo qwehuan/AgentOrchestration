@@ -7,15 +7,93 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from .auth_service import extract_credentials, validate_token, check_scope
+
 logger = logging.getLogger(__name__)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
+    """Authentication & authorization middleware.
+
+    Protects all ``/api/v2/`` routes *except* ``/api/v2/auth/token``
+    by:
+
+    1. Normalising the URL path (trailing-slash removal) before
+       path matching so that a trailing-slash redirect cannot bypass
+       the auth guard.
+    2. Extracting credentials from the ``Authorization: Bearer``
+       header **or** the ``session`` cookie (via
+       :func:`auth_service.extract_credentials`).
+    3. Validating the token (expiry, revocation) via
+       :func:`auth_service.validate_token`.
+    4. Checking the principal has at least the minimum scope required
+       by the HTTP method (GET → ``agent:read``, POST → ``agent:write``,
+       DELETE → ``agent:delete``, others → ``agent:read``).
+
+    Returns
+    -------
+    - **200/2xx** – credentials valid and scope sufficient; request
+      proceeds to the route.
+    - **401** – missing, expired, revoked, or unknown token.
+    - **403** – valid token but insufficient scope for the HTTP method.
+    """
+
+    # Map HTTP verbs to the minimum scope required
+    _SCOPE_MAP: dict[str, str] = {
+        "GET": "agent:read",
+        "POST": "agent:write",
+        "PUT": "agent:write",
+        "PATCH": "agent:write",
+        "DELETE": "agent:delete",
+    }
+    _DEFAULT_SCOPE = "agent:read"
+    _PUBLIC_PATHS = frozenset({
+        "/api/v2/auth/token",
+    })
+
+    def _normalise_path(self, path: str) -> str:
+        """Strip a single trailing slash (if present) for path matching.
+
+        We only strip the trailing slash for *matching* purposes so that
+        ``/api/v2/agents`` and ``/api/v2/agents/`` are treated the same
+        way.  The actual redirect behaviour (if any) is left to FastAPI's
+        route resolver.
+        """
+        if len(path) > 1 and path.endswith("/"):
+            return path.rstrip("/")
+        return path
+
+    def _required_scope(self, method: str) -> str:
+        return self._SCOPE_MAP.get(method.upper(), self._DEFAULT_SCOPE)
+
+    def _is_protected(self, path: str) -> bool:
+        normalised = self._normalise_path(path)
+        if normalised in self._PUBLIC_PATHS:
+            return False
+        return normalised.startswith("/api/v2")
+
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
-            token = request.headers.get("Authorization", "")
-            if not token.startswith("Bearer "):
-                return Response(status_code=401, content="Unauthorized")
+        if not self._is_protected(str(request.url.path)):
+            return await call_next(request)
+
+        # 1. Extract credentials (Bearer header or session cookie)
+        token = extract_credentials(request)
+        if not token:
+            return Response(status_code=401, content="Unauthorized")
+
+        # 2. Validate token (existence, expiry, revocation)
+        principal = validate_token(token)
+        if principal is None:
+            return Response(status_code=401, content="Unauthorized")
+
+        # 3. Check scope
+        required = self._required_scope(request.method)
+        if not check_scope(principal, required):
+            return Response(status_code=403, content="Forbidden")
+
+        # Attach principal so downstream handlers can inspect it
+        request.state.principal = principal
+
         return await call_next(request)
 
 
@@ -50,130 +128,61 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
         return response
 
-# 2019-03-01T18:35:19 update
 
-# 2019-04-03T13:22:05 update
+class SecurityHeadersMiddleware:
+    """ASGI middleware that ensures security headers are set on every response.
 
-# 2019-04-30T17:18:49 update
+    Registered as the outermost middleware so it wraps all other middleware.
+    Uses ASGI-level interception to guarantee headers are applied on every
+    response, including when inner ``BaseHTTPMiddleware`` subclasses return
+    raw Response objects (a known Starlette limitation).
+    """
 
-# 2019-08-20T09:29:03 update
+    SECURITY_HEADERS = [
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"content-security-policy", b"default-src 'self'"),
+        (b"cache-control", b"no-store"),
+        (b"x-xss-protection", b"0"),
+        (b"strict-transport-security", b"max-age=31536000; includeSubDomains"),
+    ]
 
-# 2019-08-30T15:52:06 update
+    def __init__(self, app):
+        self.app = app
 
-# 2019-11-23T16:58:42 update
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-# 2020-02-18T10:04:07 update
+        response_started = False
 
-# 2020-04-21T17:35:30 update
+        async def send_with_headers(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+                existing = dict(message.get("headers", []) or [])
+                for name, value in self.SECURITY_HEADERS:
+                    if name not in existing:
+                        existing[name] = value
+                message["headers"] = list(existing.items())
+            await send(message)
 
-# 2020-05-22T11:10:34 update
-
-# 2020-07-02T12:31:26 update
-
-# 2020-07-05T13:52:59 update
-
-# 2020-08-21T20:36:45 update
-
-# 2021-01-19T09:17:15 update
-
-# 2021-01-29T11:34:24 update
-
-# 2021-02-04T15:21:21 update
-
-# 2021-04-19T19:23:15 update
-
-# 2021-05-20T16:50:15 update
-
-# 2021-06-22T19:23:44 update
-
-# 2021-09-09T13:44:55 update
-
-# 2021-09-16T09:30:20 update
-
-# 2021-10-14T20:42:33 update
-
-# 2021-12-28T16:39:14 update
-
-# 2022-01-26T19:07:27 update
-
-# 2022-01-28T08:03:41 update
-
-# 2022-03-23T12:17:02 update
-
-# 2022-04-06T12:12:27 update
-
-# 2022-04-21T14:53:01 update
-
-# 2022-06-30T08:37:32 update
-
-# 2022-07-06T10:44:45 update
-
-# 2022-11-02T11:12:47 update
-
-# 2022-11-15T20:54:21 update
-
-# 2022-11-23T14:13:34 update
-
-# 2023-01-26T10:03:44 update
-
-# 2023-02-09T17:08:10 update
-
-# 2023-02-16T10:04:00 update
-
-# 2023-03-14T11:52:03 update
-
-# 2023-04-10T12:42:07 update
-
-# 2023-04-26T10:43:39 update
-
-# 2023-06-27T08:18:07 update
-
-# 2023-08-30T15:30:40 update
-
-# 2023-08-30T14:10:05 update
-
-# 2023-10-09T18:32:46 update
-
-# 2023-11-21T20:35:55 update
-
-# 2024-03-07T19:17:39 update
-
-# 2024-04-01T18:06:19 update
-
-# 2024-07-18T15:37:34 update
-
-# 2024-07-25T09:21:53 update
-
-# 2024-08-12T14:24:22 update
-
-# 2024-11-18T08:50:54 update
-
-# 2025-04-08T12:43:05 update
-
-# 2025-06-03T08:10:47 update
-
-# 2025-06-12T08:37:52 update
-
-# 2025-06-17T08:36:56 update
-
-# 2025-07-02T18:09:42 update
-
-# 2025-07-22T12:39:21 update
-
-# 2025-10-13T12:13:46 update
-
-# 2025-12-05T09:44:22 update
-
-# 2025-12-22T18:34:47 update
-
-# 2026-01-26T15:36:23 update
-
-# 2026-02-13T12:36:40 update
-
-# 2026-02-26T11:07:15 update
-
-# 2026-03-19T11:00:17 update
-
-# 2026-03-27T12:58:53 update
-
-# 2026-05-12T17:19:36 update
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except Exception:
+            # Only send a fallback 500 if no response has been sent yet.
+            # Starlette's own ServerErrorMiddleware handles the response first
+            # (with headers already injected via send_with_headers) and then
+            # re-raises, so we must avoid a double write.
+            if not response_started:
+                logger.exception("Unhandled exception in middleware stack")
+                await send({
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": list(self.SECURITY_HEADERS),
+                })
+                await send({
+                    "type": "http.response.body",
+                    "body": b"Internal Server Error",
+                })
